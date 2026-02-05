@@ -175,7 +175,8 @@ class GFRenderer(nn.Module):
             sh_degree=0,
             campos=cam_center,
             prefiltered=False,
-            debug=False
+            debug=False,
+            antialiasing=self.anti_alias, 
         )
         raster_settings_bg = GaussianRasterizationSettings(
             image_height=self.image_size,
@@ -189,7 +190,8 @@ class GFRenderer(nn.Module):
             sh_degree=0,
             campos=cam_center,
             prefiltered=False,
-            debug=False
+            debug=False,
+            antialiasing=self.anti_alias,
         )
         self.rasterizer = GaussianRasterizer(raster_settings=self.raster_settings)
         self.rasterizer_bg = GaussianRasterizer(raster_settings=raster_settings_bg)
@@ -244,6 +246,21 @@ class GFRenderer(nn.Module):
             pass
         
         if cov3D_precomp != None:
+            printed_alpha_range = False
+
+            def _unpack_rasterizer(out):
+                nonlocal printed_alpha_range
+                if len(out) == 4:
+                    image, _, _, alpha = out
+                elif len(out) == 3:
+                    image, _, alpha = out
+                    if not printed_alpha_range:
+                        print(alpha.min().item(), alpha.max().item())
+                        printed_alpha_range = True
+                else:
+                    raise RuntimeError(f"Unexpected rasterizer outputs: {len(out)}")
+                return image, alpha
+
             seg_color = (self.part_label.float() * 0.2).unsqueeze(-1).expand(-1, 3)
             body_mask, up_mask, hair_mask, shoes_mask, low_mask = self.part_mask.clone().chunk(5)
 
@@ -254,22 +271,38 @@ class GFRenderer(nn.Module):
             shoes_mask *= opacity_mask
             low_mask *= opacity_mask
 
-            image_, _, _, alpha = self.rasterizer(means3D=means3D[opacity_mask], colors_precomp=colors_precomp[opacity_mask], \
-                opacities=opacities[opacity_mask], means2D=screenspace_points[opacity_mask], cov3D_precomp=cov3D_precomp[opacity_mask])
-            seg_, _, _, _ = self.rasterizer_bg(means3D=means3D[opacity_mask], colors_precomp=seg_color[opacity_mask], \
-                opacities=opacities[opacity_mask], means2D=screenspace_points[opacity_mask], cov3D_precomp=cov3D_precomp[opacity_mask])
-            image_body, _, _, alpha_body = self.rasterizer(means3D=means3D[body_mask], colors_precomp=colors_precomp[body_mask], \
-                opacities=opacities[body_mask], means2D=screenspace_points[body_mask], cov3D_precomp=cov3D_precomp[body_mask])
-            _, _, _, alpha_inner = self.rasterizer(means3D=means3D[body_mask], colors_precomp=colors_precomp[body_mask], \
-                opacities=opacities[body_mask].detach()*0+1, means2D=screenspace_points[body_mask], cov3D_precomp=cov3D_precomp[body_mask])
-            image_cloth, _, _, alpha_cloth = self.rasterizer(means3D=means3D[up_mask], colors_precomp=colors_precomp[up_mask], \
-                opacities=opacities[up_mask], means2D=screenspace_points[up_mask], cov3D_precomp=cov3D_precomp[up_mask])
-            image_hair, _, _, alpha_hair = self.rasterizer(means3D=means3D[hair_mask], colors_precomp=colors_precomp[hair_mask], \
-                opacities=opacities[hair_mask], means2D=screenspace_points[hair_mask], cov3D_precomp=cov3D_precomp[hair_mask])
-            image_shoes, _, _, alpha_shoes = self.rasterizer(means3D=means3D[shoes_mask], colors_precomp=colors_precomp[shoes_mask], \
-                opacities=opacities[shoes_mask], means2D=screenspace_points[shoes_mask], cov3D_precomp=cov3D_precomp[shoes_mask])
-            image_low, _, _, alpha_low = self.rasterizer(means3D=means3D[low_mask], colors_precomp=colors_precomp[low_mask], \
-                opacities=opacities[low_mask], means2D=screenspace_points[low_mask], cov3D_precomp=cov3D_precomp[low_mask])
+            image_, alpha = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[opacity_mask], colors_precomp=colors_precomp[opacity_mask],
+                opacities=opacities[opacity_mask], means2D=screenspace_points[opacity_mask],
+                cov3D_precomp=cov3D_precomp[opacity_mask]))
+            seg_, _ = _unpack_rasterizer(self.rasterizer_bg(
+                means3D=means3D[opacity_mask], colors_precomp=seg_color[opacity_mask],
+                opacities=opacities[opacity_mask], means2D=screenspace_points[opacity_mask],
+                cov3D_precomp=cov3D_precomp[opacity_mask]))
+            image_body, alpha_body = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[body_mask], colors_precomp=colors_precomp[body_mask],
+                opacities=opacities[body_mask], means2D=screenspace_points[body_mask],
+                cov3D_precomp=cov3D_precomp[body_mask]))
+            _, alpha_inner = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[body_mask], colors_precomp=colors_precomp[body_mask],
+                opacities=opacities[body_mask].detach()*0+1, means2D=screenspace_points[body_mask],
+                cov3D_precomp=cov3D_precomp[body_mask]))
+            image_cloth, alpha_cloth = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[up_mask], colors_precomp=colors_precomp[up_mask],
+                opacities=opacities[up_mask], means2D=screenspace_points[up_mask],
+                cov3D_precomp=cov3D_precomp[up_mask]))
+            image_hair, alpha_hair = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[hair_mask], colors_precomp=colors_precomp[hair_mask],
+                opacities=opacities[hair_mask], means2D=screenspace_points[hair_mask],
+                cov3D_precomp=cov3D_precomp[hair_mask]))
+            image_shoes, alpha_shoes = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[shoes_mask], colors_precomp=colors_precomp[shoes_mask],
+                opacities=opacities[shoes_mask], means2D=screenspace_points[shoes_mask],
+                cov3D_precomp=cov3D_precomp[shoes_mask]))
+            image_low, alpha_low = _unpack_rasterizer(self.rasterizer(
+                means3D=means3D[low_mask], colors_precomp=colors_precomp[low_mask],
+                opacities=opacities[low_mask], means2D=screenspace_points[low_mask],
+                cov3D_precomp=cov3D_precomp[low_mask]))
             seg = torch.cat([alpha_inner, seg_, alpha_body, alpha_cloth, alpha_hair, alpha_shoes, alpha_low], dim=0)
             image = torch.cat([image_, image_body, image_cloth, image_hair, image_shoes, image_low], dim=0)
         else:

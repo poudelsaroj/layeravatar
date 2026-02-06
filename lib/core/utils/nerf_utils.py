@@ -101,19 +101,31 @@ def _extract_geometry(bound_min, bound_max, resolution, threshold, query_func):
     return vertices, triangles
 
 
-def extract_geometry(decoder, code_single, resolution=256, threshold=10):
+def extract_geometry(decoder, code_single, resolution=256, threshold=10, part_ids=None):
 
     def query_func(pts):
         with torch.no_grad():
             pts = pts.to(code_single.device)[None]
-            sigma = decoder.point_density_decode(
-                pts,
-                code_single[None])[0].flatten()
+            if part_ids is None:
+                sigma_out = decoder.point_density_decode(pts, code_single[None])
+            else:
+                try:
+                    sigma_out = decoder.point_density_decode(
+                        pts, code_single[None], part_ids=part_ids)
+                except TypeError:
+                    sigma_out = decoder.point_density_decode(pts, code_single[None])
+            sigma = sigma_out[0] if isinstance(sigma_out, (tuple, list)) else sigma_out
+            sigma = sigma.flatten()
             out_mask = (pts.squeeze(0) < decoder.aabb[:3]).any(dim=-1) | (pts.squeeze(0) > decoder.aabb[3:]).any(dim=-1)
             sigma.masked_fill_(out_mask, 0)
         return sigma
 
+    if hasattr(decoder, "get_mesh_bounds"):
+        bound_min, bound_max = decoder.get_mesh_bounds(code_single[None])
+    else:
+        bound_min, bound_max = decoder.aabb[:3] - 0.1, decoder.aabb[3:] + 0.1
+
     vertices, triangles = _extract_geometry(
-        decoder.aabb[:3] - 0.1, decoder.aabb[3:] + 0.1,
+        bound_min, bound_max,
         resolution=resolution, threshold=threshold, query_func=query_func)
     return vertices, triangles

@@ -216,6 +216,31 @@ class BaseNeRF(nn.Module):
                 mesh_threshold)
             mesh = trimesh.Trimesh(vertices, triangles, process=False)
             mesh.export(os.path.join(save_dir, scene_name_single) + '.stl')
+            mesh.export(os.path.join(save_dir, scene_name_single) + '.obj')
+            mesh.export(os.path.join(save_dir, scene_name_single) + '_full_render.obj')
+
+            part_map_fn = getattr(decoder, 'mesh_part_map', None)
+            if callable(part_map_fn):
+                for part_name, part_ids in part_map_fn().items():
+                    part_vertices, part_triangles = extract_geometry(
+                        decoder,
+                        code_single,
+                        mesh_resolution,
+                        mesh_threshold,
+                        part_ids=part_ids)
+                    if len(part_vertices) == 0 or len(part_triangles) == 0:
+                        continue
+                    part_mesh = trimesh.Trimesh(part_vertices, part_triangles, process=False)
+                    part_mesh.export(os.path.join(save_dir, f'{scene_name_single}_{part_name}.obj'))
+                    if part_name == 'body':
+                        part_mesh.export(os.path.join(save_dir, f'{scene_name_single}_body_sim.obj'))
+
+            # Export SMPL-X body as a clean collision/simulation proxy when available.
+            if hasattr(decoder, 'deformer') and hasattr(decoder.deformer, 'vs_template') and hasattr(decoder.deformer, 'smpl_faces'):
+                smplx_vertices = decoder.deformer.vs_template[0].detach().cpu().numpy()
+                smplx_faces = decoder.deformer.smpl_faces.detach().cpu().numpy()
+                smplx_mesh = trimesh.Trimesh(smplx_vertices, smplx_faces, process=False)
+                smplx_mesh.export(os.path.join(save_dir, f'{scene_name_single}_body_smplx.obj'))
 
     def get_init_code_(self, num_scenes, device=None):
         code_ = torch.empty(

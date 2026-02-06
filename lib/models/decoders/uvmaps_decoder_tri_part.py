@@ -252,6 +252,127 @@ class UVTPDecoder(VolumeRenderer):
         defm_pcd, tfs = self.xyz_transform(canon_pcd, smpl_params, num_scenes, avoid_penetration=avoid_penetration)
         
         return defm_pcd, sigmas, rgbs, offset, radius, tfs, rot, mean_body_color, attrmap
+
+    def _compute_mesh_std(self, pcd, radius):
+        # Match renderer scaling as closely as possible, then use an isotropic proxy for 3D field queries.
+        part_sizes = [34858, 21424, 11056, 22152]
+        if pcd.shape[1] == sum(part_sizes):
+            part_pcd = pcd.reshape(-1, 3).split(part_sizes, dim=0)
+            base_dist2 = torch.cat(
+                [torch.clamp_min(distCUDA2(pt), 1e-7) for pt in part_pcd], dim=0
+            )
+            base_scale = torch.sqrt(base_dist2)[..., None].repeat(1, 3).to(pcd.dtype)
+            base_scale[:, -1] *= 0.01
+            base_scale = base_scale.reshape(1, -1, 3)
+        else:
+            dist2, _, _ = ops.knn_points(pcd, pcd, K=2, return_nn=False)
+            base_dist2 = torch.clamp_min(dist2[..., 1], 1e-7)
+            base_scale = torch.sqrt(base_dist2)[..., None].repeat(1, 1, 3)
+            base_scale[..., 2] *= 0.01
+
+        radius_scale = torch.clamp(radius + 1.0, min=0.01)
+        scale = radius_scale * base_scale
+        std = scale.abs().mean(dim=-1, keepdim=True).clamp_min(1e-4)
+        return std
+
+    def _get_mesh_cache(self, code):
+        code_ptr = code.data_ptr()
+        cache = getattr(self, "_mesh_cache", None)
+        if cache is None or cache["code_ptr"] != code_ptr:
+            with torch.no_grad():
+                pcd, sigmas, _, _, radius, _, _, _, _ = self.extract_pcd(
+                    code, smpl_params=None, init=False, composite=False, avoid_penetration=False)
+                pcd = pcd.reshape(pcd.shape[0], -1, 3)
+                sigmas = sigmas.reshape(sigmas.shape[0], -1, 1)
+                radius = radius.reshape(radius.shape[0], -1, 3)
+                labels = self.pcd_label.detach().long()
+
+                if pcd.shape[1] != sigmas.shape[1]:
+                    if pcd.shape[1] % sigmas.shape[1] != 0:
+                        raise RuntimeError(
+                            f"Mesh cache shape mismatch: pcd={pcd.shape}, sigmas={sigmas.shape}"
+                        )
+                    repeat_factor = pcd.shape[1] // sigmas.shape[1]
+                    sigmas = sigmas.repeat_interleave(repeat_factor, dim=1)
+                    radius = radius.repeat_interleave(repeat_factor, dim=1)
+                    labels = labels.repeat_interleave(repeat_factor)
+
+                std = self._compute_mesh_std(pcd.detach(), radius.detach())
+            self._mesh_cache = {
+                "code_ptr": code_ptr,
+                "pcd": pcd.detach(),
+                "sigmas": sigmas.detach(),
+                "radius": radius.detach(),
+                "std": std.detach(),
+                "labels": labels,
+            }
+        return (
+            self._mesh_cache["pcd"],
+            self._mesh_cache["sigmas"],
+            self._mesh_cache["radius"],
+            self._mesh_cache["std"],
+            self._mesh_cache["labels"],
+        )
+
+    def get_mesh_bounds(self, code, margin=0.05):
+        pcd, _, _, std, _ = self._get_mesh_cache(code)
+        pcd = pcd.reshape(-1, 3)
+        dyn_margin = torch.quantile(std.reshape(-1), 0.99).item() * 6.0
+        m = max(margin, dyn_margin)
+        bound_min = pcd.min(dim=0).values - m
+        bound_max = pcd.max(dim=0).values + m
+        return bound_min, bound_max
+
+    def mesh_part_map(self):
+        return {
+            "body": [1],
+            "top": [2],
+            "bottom": [5],
+            "hair": [3],
+            "shoes": [4],
+        }
+
+    def point_density_decode(self, xyzs, code, smpl_params=None, part_ids=None):
+        # xyzs: (B, M, 3), code: (B, C, H, W)
+        pcd, sigmas, _, std, labels = self._get_mesh_cache(code)
+        b = xyzs.shape[0]
+        xyzs = xyzs.reshape(b, -1, 3)
+        if pcd.shape[0] != b:
+            pcd = pcd.expand(b, -1, -1)
+            sigmas = sigmas.expand(b, -1, -1)
+            std = std.expand(b, -1, -1)
+        pcd = pcd.to(xyzs.device)
+        sigmas = sigmas.to(xyzs.device).clamp_min(0.0)
+        std = std.to(xyzs.device).clamp_min(1e-4)
+        if part_ids is not None:
+            part_ids = torch.as_tensor(part_ids, device=labels.device, dtype=labels.dtype)
+            keep_mask = (labels[:, None] == part_ids[None, :]).any(dim=1)
+            if keep_mask.sum() == 0:
+                empty = torch.zeros((b, xyzs.shape[1], 1), device=xyzs.device, dtype=sigmas.dtype)
+                return empty, None, None, None
+            pcd = pcd[:, keep_mask, :]
+            sigmas = sigmas[:, keep_mask, :]
+            std = std[:, keep_mask, :]
+        num_points = xyzs.shape[1]
+        chunk = 16384
+        k_neighbors = 16
+        outputs = []
+        for start in range(0, num_points, chunk):
+            end = min(start + chunk, num_points)
+            pts = xyzs[:, start:end, :]
+            dist2, idx, _ = ops.knn_points(pts, pcd, K=k_neighbors, return_nn=False)
+            idx_expand = idx.unsqueeze(-1)
+            sigma_k = torch.gather(
+                sigmas.unsqueeze(2).expand(-1, -1, k_neighbors, -1), 1, idx_expand
+            )
+            std_k = torch.gather(
+                std.unsqueeze(2).expand(-1, -1, k_neighbors, -1), 1, idx_expand
+            ).clamp_min(1e-4)
+            weight = torch.exp(-0.5 * dist2.unsqueeze(-1) / (std_k * std_k))
+            sigma = (sigma_k * weight).sum(dim=2)
+            outputs.append(sigma)
+        sigma_out = torch.cat(outputs, dim=1)
+        return sigma_out, None, None, None
     
     def _decode(self, point_code, init=False, composite=False):
         assert point_code.dim() == 4
